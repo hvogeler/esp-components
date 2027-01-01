@@ -1,0 +1,5 @@
+version: "1.0.27"
+description: "WeAct Studio 2.13 inch e-paper (SSD1680) driver: SPI, framebuffer and full refresh"
+dependencies:
+  idf:
+    version: ">=5.5.1"

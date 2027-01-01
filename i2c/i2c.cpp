@@ -2,7 +2,7 @@
 #include "esp_log.h"
 #include "sdkconfig.h"
 
-static constexpr char *TAG = "I2c";
+static constexpr const char *TAG = "I2c";
 
 void I2c::init()
 {

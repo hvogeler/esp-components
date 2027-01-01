@@ -144,6 +144,108 @@ void Bmp280::compensate_temp_press(int32_t raw_temp, int32_t raw_press,
     *pressure = p_64 / 256.0;
 }
 
+esp_err_t Bmp280::read_humidity_calibration()
+{
+    // H1 is at 0xA1; H2..H6 are at 0xE1..0xE7 (BME280 datasheet, section 4.2.2)
+    uint8_t h1 = 0;
+    uint8_t e[7] = {0};
+    // Called from init(), which already holds the I2C mutex: do not lock here.
+    auto &i2c = I2c::getInstance();
+    esp_err_t err = i2c.receive(dev_handle, BME280_REG_HUM_CALIB_H1, &h1, 1);
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+    err = i2c.receive(dev_handle, BME280_REG_HUM_CALIB_START, e, 7);
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    calib_data.dig_H1 = h1;
+    calib_data.dig_H2 = (int16_t)((e[1] << 8) | e[0]);
+    calib_data.dig_H3 = e[2];
+    calib_data.dig_H4 = (int16_t)((e[3] << 4) | (e[4] & 0x0F));
+    calib_data.dig_H5 = (int16_t)((e[5] << 4) | (e[4] >> 4));
+    calib_data.dig_H6 = (int8_t)e[6];
+    ESP_LOGI(TAG, "Humidity calibration: H1=%u, H2=%d, H3=%u, H4=%d, H5=%d, H6=%d",
+             calib_data.dig_H1, calib_data.dig_H2, calib_data.dig_H3,
+             calib_data.dig_H4, calib_data.dig_H5, calib_data.dig_H6);
+    return ESP_OK;
+}
+
+int32_t Bmp280::compute_t_fine(int32_t raw_temp) const
+{
+    int32_t var1 = ((((raw_temp >> 3) - ((int32_t)calib_data.dig_T1 << 1))) * ((int32_t)calib_data.dig_T2)) >> 11;
+    int32_t var2 = (((((raw_temp >> 4) - ((int32_t)calib_data.dig_T1)) *
+                      ((raw_temp >> 4) - ((int32_t)calib_data.dig_T1))) >>
+                     12) *
+                    ((int32_t)calib_data.dig_T3)) >>
+                   14;
+    return var1 + var2;
+}
+
+double Bmp280::compensate_humidity(int32_t raw_temp, int32_t raw_hum) const
+{
+    // Integer compensation from the BME280 datasheet (section 4.2.3)
+    int32_t v_x1 = compute_t_fine(raw_temp) - 76800;
+    v_x1 = (((((raw_hum << 14) - ((int32_t)calib_data.dig_H4 << 20) -
+               ((int32_t)calib_data.dig_H5 * v_x1)) +
+              16384) >>
+             15) *
+            (((((((v_x1 * (int32_t)calib_data.dig_H6) >> 10) *
+                 (((v_x1 * (int32_t)calib_data.dig_H3) >> 11) + 32768)) >>
+                10) +
+               2097152) *
+                  (int32_t)calib_data.dig_H2 +
+              8192) >>
+             14));
+    v_x1 = v_x1 - (((((v_x1 >> 15) * (v_x1 >> 15)) >> 7) * (int32_t)calib_data.dig_H1) >> 4);
+    v_x1 = v_x1 < 0 ? 0 : v_x1;
+    v_x1 = v_x1 > 419430400 ? 419430400 : v_x1;
+    return (double)(v_x1 >> 12) / 1024.0;
+}
+
+esp_err_t Bmp280::read_full(double *temperature, double *pressure, double *humidity)
+{
+    int32_t raw_temp, raw_press;
+    esp_err_t err = read_raw(&raw_temp, &raw_press);
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+    compensate_temp_press(raw_temp, raw_press, temperature, pressure);
+
+    if (humidity == nullptr)
+    {
+        return ESP_OK;
+    }
+    if (!has_humidity())
+    {
+        *humidity = -1.0;
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    uint8_t d[2] = {0};
+    {
+        auto &i2c = I2c::getInstance();
+        std::lock_guard<std::mutex> lock_i2c(i2c.getMutex());
+        err = i2c.receive(dev_handle, BME280_REG_HUM_MSB, d, 2);
+    }
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Failed to read humidity data");
+        return err;
+    }
+    int32_t raw_hum = ((int32_t)d[0] << 8) | d[1];
+    if (raw_hum == 0x8000) // humidity skipped
+    {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    *humidity = compensate_humidity(raw_temp, raw_hum);
+    return ESP_OK;
+}
+
 esp_err_t Bmp280::read(double *temperature, double *pressure)
 {
     int32_t raw_temp, raw_press;
@@ -176,6 +278,7 @@ esp_err_t Bmp280::init()
         if (err == ESP_OK && (chip_id == BMP280_CHIP_ID || chip_id == BME280_CHIP_ID))
         {
             i2c_dev_addr = I2C_ADDRESS;
+            chip_id_ = chip_id;
             found = true;
             ESP_LOGI(TAG, "Found %s at address 0x%02x (chip ID: 0x%02x)",
                      chip_id == BME280_CHIP_ID ? "BME280" : "BMP280",
@@ -230,6 +333,23 @@ esp_err_t Bmp280::init()
     }
     ESP_LOGI(TAG, "Calibration: T1=%u, T2=%d, T3=%d, P1=%u",
              calib_data.dig_T1, calib_data.dig_T2, calib_data.dig_T3, calib_data.dig_P1);
+
+    // BME280: humidity oversampling (x1) must be written before CTRL_MEAS to take effect
+    if (chip_id_ == BME280_CHIP_ID)
+    {
+        err = read_humidity_calibration();
+        if (err != ESP_OK)
+        {
+            ESP_LOGE(TAG, "Failed to read humidity calibration");
+            return err;
+        }
+        err = i2c.transmit(dev_handle, BME280_REG_CTRL_HUM, 0x01); // osrs_h = x1
+        if (err != ESP_OK)
+        {
+            ESP_LOGE(TAG, "Failed to configure CTRL_HUM");
+            return err;
+        }
+    }
 
     // Configure sensor with settings from Kconfig
     uint8_t ctrl_meas = build_ctrl_meas(0x00); // mode = sleep initially

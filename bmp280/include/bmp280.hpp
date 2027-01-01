@@ -21,6 +21,12 @@
 #define BMP280_CHIP_ID  0x58
 #define BME280_CHIP_ID  0x60
 
+// BME280 humidity registers
+#define BME280_REG_CTRL_HUM     0xF2
+#define BME280_REG_HUM_MSB      0xFD
+#define BME280_REG_HUM_CALIB_H1 0xA1
+#define BME280_REG_HUM_CALIB_START 0xE1
+
 // Calibration data structure
 struct bmp280_calib_data
 {
@@ -36,12 +42,20 @@ struct bmp280_calib_data
     int16_t dig_P7;
     int16_t dig_P8;
     int16_t dig_P9;
+    // BME280 only
+    uint8_t dig_H1;
+    int16_t dig_H2;
+    uint8_t dig_H3;
+    int16_t dig_H4;
+    int16_t dig_H5;
+    int8_t dig_H6;
 };
 
 class Bmp280
 {
     i2c_master_dev_handle_t dev_handle;
     uint8_t i2c_dev_addr;
+    uint8_t chip_id_ = 0;
     bmp280_calib_data calib_data;
 
     mutable std::mutex mutex_;
@@ -79,12 +93,22 @@ public:
     // Convenience method to read compensated values directly
     esp_err_t read(double *temperature, double *pressure);
 
+    // True when the chip is a BME280 (has a humidity sensor). Valid after init().
+    bool has_humidity() const { return chip_id_ == BME280_CHIP_ID; }
+
+    // Reads temperature (degC), pressure (Pa) and, on BME280 only, relative humidity (%RH).
+    // Returns ESP_ERR_NOT_SUPPORTED for humidity on a BMP280 (humidity is set to -1).
+    esp_err_t read_full(double *temperature, double *pressure, double *humidity);
+
 private:
     Bmp280() : dev_handle(nullptr), i2c_dev_addr(0)
     {
     }
 
     esp_err_t read_calibration();
+    esp_err_t read_humidity_calibration();
+    int32_t compute_t_fine(int32_t raw_temp) const;
+    double compensate_humidity(int32_t raw_temp, int32_t raw_hum) const;
 
     // Build CTRL_MEAS register value from oversampling settings
     static constexpr uint8_t build_ctrl_meas(uint8_t mode = 0x01)
